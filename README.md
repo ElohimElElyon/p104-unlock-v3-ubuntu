@@ -1,8 +1,29 @@
 <h2><strong>2026-11-01: Due to current technical limitations, physical x16 on the P104 is not achievable at this time; this project will be on an extended hiatus for further exploration.</strong></h2>
 
-# P104-100: PCIe Gen2 x4 unlock + x16 width declaration (Windows, full open source)
+# P104-100: PCIe Gen2 x4 unlock + x16 width declaration (Ubuntu 24.04 & Windows, full open source)
 
 [中文](README.zh-CN.md) | **English**
+
+## Ubuntu 24.04 / Linux Quick Start
+
+Direct sysfs PCI `config` + `resource0` BAR0 `mmap` backend (`tools/lib_p104.py`, `tools/lib_session.py`) — no BYOVD drivers, no kernel rebuilds, no driver-version lock-in.
+
+```bash
+python3 p104-unlock.py --status      # quick status (works without sudo; full BAR0 with sudo)
+sudo python3 p104-unlock.py --diag   # read-only PCIe & BAR0 dump (tools/read_probe.py)
+sudo python3 p104-unlock.py --dry-run
+sudo python3 p104-unlock.py --once   # one-shot Gen2 + x16 width arm (add --no-width for Gen2 only)
+sudo python3 p104-unlock.py --watch  # 20 ms resident watchdog
+sudo python3 p104-unlock.py --install / --uninstall   # systemd service + nvidia-persistenced drop-in
+python3 p104-unlock.py --bw          # CUDA pinned H2D/D2H bandwidth test (libcuda.so.1)
+sudo python3 p104-unlock.py --off    # disarm x16 width back to 0x20085800
+```
+
+**Tested on:** Ubuntu 24.04.5 LTS, kernel `7.0.0-44-generic`, `nvidia-driver-580-server` `580.196.07`, P104-100 (`10DE:1B87`, Root Port `00:1B.0`):
+- `--diag`, `--dry-run`, `--once` (`LNKCAP x16`, `0x8C040 = 0x80545800`), `--off` (`0x20085800`), `--install` (`p104-unlock-v3.service` active)
+- `--bw` pinned CUDA bandwidth: **H2D `1.69 GB/s` / D2H `1.68 GB/s`**
+
+---
 
 > Windows tool for the NVIDIA **P104-100** (GP104 mining card, `10DE:1B87`):
 > factory **Gen1 x4 (≈0.78 GB/s)** → **Gen2 x4 (≈1.55/1.69 GB/s measured)**,

@@ -28,11 +28,13 @@
     s = get_session()
 """
 import ctypes as C
-import ctypes.wintypes as W
 import os
 import struct
 import sys
 import time
+
+if os.name == "nt":
+    import ctypes.wintypes as W
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -87,6 +89,28 @@ def _pci_ok(s):
 def _find_gpu(s, vendor=0x10DE, device=0x1B87, bus_max=64):
     """枚举 vendor:device（默认 10DE:1B87 = P104-100），并填好 loc/bar/cap/root。
     ★ 不依赖 lib_p104.find()（那个只扫 fn0 且缓存状态）。"""
+    if not L.IS_WIN and os.path.isdir("/sys/bus/pci/devices"):
+        for name in sorted(os.listdir("/sys/bus/pci/devices")):
+            if not name.startswith("0000:") or len(name) != 12:
+                continue
+            bus = int(name[5:7], 16)
+            dev = int(name[8:10], 16)
+            fn = int(name[11], 16)
+            i2 = s.prd(bus, dev, fn, 0x00)
+            if i2 is None or i2 == 0xFFFFFFFF:
+                continue
+            if (i2 & 0xFFFF) == vendor and ((i2 >> 16) & 0xFFFF) == device:
+                s.loc = (bus, dev, fn)
+                bar = s.prd(bus, dev, fn, 0x10)
+                if bar is None:
+                    return False
+                s.bar = bar & 0xFFFFFFF0
+                s.cap = s.pcie_cap(bus, dev, fn)
+                s.root = s.find_root_port(bus, dev, fn)
+                if s.root:
+                    s.root_cap = s.pcie_cap(*s.root)
+                return True
+        return False
     for bus in range(0, bus_max):
         for dev in range(0, 32):
             id0 = s.prd(bus, dev, 0, 0x00)
@@ -128,6 +152,8 @@ class FastSession(L.Session):
             self.ht = _open("\\\\.\\" + self.svc_ts)
 
     def open(self, restart=False, detect_write=False):
+        if not L.IS_WIN:
+            return super().open(restart=restart, detect_write=detect_write)
         if restart:
             self.close()
         self._open_devices()
@@ -147,6 +173,8 @@ class FastSession(L.Session):
         return ok
 
     def close(self, unload=False):
+        if not L.IS_WIN:
+            return super().close(unload=unload)
         for h in (self.hw, self.ht):
             if h not in (None, INVALID):
                 try:
@@ -163,6 +191,15 @@ def get_session(verbose=True, detect_write=True, vendor=0x10DE, device=0x1B87,
 
     detect_write=False 时不做任何写探测（纯只读）。
     """
+    if not L.IS_WIN:
+        s = L.Session()
+        if s.open(detect_write=detect_write) and _find_gpu(s, vendor, device, bus_max):
+            if verbose:
+                print("    √ Linux sysfs 通道  设备 %02X:%02X.%d  BAR0=0x%08X  write_ioctl=%s" %
+                      (s.loc[0], s.loc[1], s.loc[2], s.bar or 0, s.write_ioctl or "None(只读)"))
+            return s
+        s.close()
+        return None
     # 候选服务名（别人正在跑的按住进程优先）
     for svc_wr, svc_ts in (("P104Gen2x4Wr", "P104Gen2x4Ts"),
                            ("P104LibWr", "P104LibTs"),
@@ -225,10 +262,10 @@ def open_session(detect_write=False, retries=3, wait=1.0, verbose=True,
         if s.open(detect_write=detect_write):
             if _find_gpu(s, vendor, device, bus_max):
                 if verbose:
+                    w = (f"0x{s.write_ioctl:08X}" if isinstance(s.write_ioctl, int) else s.write_ioctl) if s.write_ioctl else "None(只读)"
                     print("    √ 设备 %02X:%02X.%d  BAR0=0x%08X  write_ioctl=%s" %
                           (s.loc[0], s.loc[1], s.loc[2],
-                           s.bar if isinstance(s.bar, int) else int(s.bar[0]),
-                           ("0x%08X" % s.write_ioctl) if s.write_ioctl else "None(只读)"))
+                           s.bar if isinstance(s.bar, int) else int(s.bar[0]), w))
                 return s
             s.close()
         time.sleep(wait)
@@ -243,9 +280,6 @@ if __name__ == "__main__":
                 _st.reconfigure(encoding="utf-8")
         except Exception:
             pass
-    if os.name != "nt":
-        print("本工具只支持 Windows")
-        sys.exit(1)
     print("=== 测试 open_session（只读）===")
     s = open_session()
     if s is None:

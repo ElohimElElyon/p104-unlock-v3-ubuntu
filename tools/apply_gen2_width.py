@@ -545,10 +545,7 @@ def main(argv=None):
         ap.error("--timeout 至少 1 秒")
     mode = "dry-run" if a.dry_run else ("apply" if a.apply else "read-only")
 
-    if os.name != "nt":
-        print("本工具只支持 Windows（BYOVD 驱动 + Win32 API）")
-        return 2
-    if a.drivers:
+    if a.drivers and os.name == "nt":
         d = os.path.abspath(a.drivers)
         if not os.path.isfile(os.path.join(d, "WinRing0x64.sys")):
             print("警告：%s 里没有 WinRing0x64.sys，驱动装载可能失败" % d, file=sys.stderr)

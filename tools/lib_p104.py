@@ -25,12 +25,17 @@ BYOVD 驱动路径不再写死本机路径：
 用法：import lib_p104 as L;  s = L.Session();  s.open()
 """
 import ctypes as C
-import ctypes.wintypes as W
 import os
 import struct
 import subprocess
 import sys
 import time
+
+IS_WIN = (os.name == "nt")
+if IS_WIN:
+    import ctypes.wintypes as W
+else:
+    import mmap
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -89,14 +94,21 @@ class Session(object):
         self.svc_wr, self.svc_ts = svc_wr, svc_ts
         self.hw = None
         self.ht = None
-        self.k = C.WinDLL("kernel32", use_last_error=True)
-        self.k.CreateFileW.restype = C.c_void_p
-        self.k.CreateFileW.argtypes = [W.LPCWSTR, W.DWORD, W.DWORD, C.c_void_p,
-                                       W.DWORD, W.DWORD, C.c_void_p]
-        self.k.DeviceIoControl.restype = W.BOOL
-        self.k.DeviceIoControl.argtypes = [C.c_void_p, W.DWORD, C.c_void_p, W.DWORD,
-                                           C.c_void_p, W.DWORD, C.POINTER(W.DWORD), C.c_void_p]
-        self.k.CloseHandle.argtypes = [C.c_void_p]
+        if IS_WIN:
+            self.k = C.WinDLL("kernel32", use_last_error=True)
+            self.k.CreateFileW.restype = C.c_void_p
+            self.k.CreateFileW.argtypes = [W.LPCWSTR, W.DWORD, W.DWORD, C.c_void_p,
+                                           W.DWORD, W.DWORD, C.c_void_p]
+            self.k.DeviceIoControl.restype = W.BOOL
+            self.k.DeviceIoControl.argtypes = [C.c_void_p, W.DWORD, C.c_void_p, W.DWORD,
+                                               C.c_void_p, W.DWORD, C.POINTER(W.DWORD), C.c_void_p]
+            self.k.CloseHandle.argtypes = [C.c_void_p]
+        else:
+            self.k = None
+            self._cfg_fds = {}   # (b, d, f) -> (fd, writable)
+            self._bar_fd = None
+            self._bar_rw = False
+            self._mmaps = {}     # page_off -> mmap.mmap
         self.pages = {}          # phys_page -> va (只映射一次)
         self.writes = []         # (kind, target, reg, old, new, note) 还原记录
         self.bar = None
@@ -106,9 +118,44 @@ class Session(object):
         self.root_cap = None
         self.write_ioctl = None
 
+    def _sysfs_dir(self, b, d, f):
+        return f"/sys/bus/pci/devices/0000:{b:02x}:{d:02x}.{f}"
+
+    def _cfg_fd(self, b, d, f, write=False):
+        key = (b, d, f)
+        cur = self._cfg_fds.get(key)
+        if cur is not None:
+            fd, rw = cur
+            if not write or rw:
+                return fd
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+            del self._cfg_fds[key]
+        p = os.path.join(self._sysfs_dir(b, d, f), "config")
+        if not os.path.exists(p):
+            return None
+        if write or self.write_ioctl is not None:
+            try:
+                fd = os.open(p, os.O_RDWR)
+                self._cfg_fds[key] = (fd, True)
+                return fd
+            except OSError:
+                if write:
+                    return None
+        try:
+            fd = os.open(p, os.O_RDONLY)
+            self._cfg_fds[key] = (fd, False)
+            return fd
+        except OSError:
+            return None
+
     # ---------------- 驱动装载 ----------------
     def _stage(self, svc, path):
         """用 sc.exe 安装并启动内核驱动。★ 这是"装驱动"动作，需要管理员权限。"""
+        if not IS_WIN:
+            return ""
         sh(f'sc.exe stop {svc}')
         sh(f'sc.exe delete {svc}')
         sh(f'sc.exe create {svc} type= kernel start= demand binPath= "{path}"')
@@ -116,13 +163,17 @@ class Session(object):
         return r
 
     def open(self, restart=False, detect_write=True):
-        """打开 BYOVD 设备句柄。
+        """打开 BYOVD 设备句柄（Linux 下校验 sysfs 访问权限）。
 
         detect_write=False 时【不做任何写操作】（连探测写都不做），
         供 read_probe.py 这类纯只读工具使用；此时 self.write_ioctl 保持 None。
         """
         if restart:
             self.close(unload=True)
+        if not IS_WIN:
+            ok = os.path.isdir("/sys/bus/pci/devices")
+            self.write_ioctl = "sysfs" if (ok and detect_write and os.geteuid() == 0) else None
+            return ok
         if self.hw is None:
             self._stage(self.svc_wr, WR)
             self.hw = self.k.CreateFileW(r"\\.\WinRing0_1_2_0", 0xC0000000, 0, None, 3, 0, None)
@@ -146,6 +197,9 @@ class Session(object):
         """自检写 IOCTL：对 PCI 配置 0x00（Vendor/Device，硬件本身只读）做同值 no-op 写。
         请求成功 == 写通道可用；值不变是硬件只读所致，不是通道问题。
         ★ 这一步仍然是一次"写 IOCTL 调用"，纯只读工具不要调用它。"""
+        if not IS_WIN:
+            self.write_ioctl = "sysfs" if os.geteuid() == 0 else None
+            return self.write_ioctl
         for c in IOCTL_PCI_WRITE_CANDIDATES:
             if self._raw_write(c, 1, 0, 0, 0x00, 0x1B8710DE):
                 self.write_ioctl = c
@@ -153,6 +207,28 @@ class Session(object):
         return None
 
     def close(self, unload=True):
+        if not IS_WIN:
+            self.pages.clear()
+            for m in self._mmaps.values():
+                try:
+                    m.close()
+                except Exception:
+                    pass
+            self._mmaps.clear()
+            if self._bar_fd is not None:
+                try:
+                    os.close(self._bar_fd)
+                except Exception:
+                    pass
+                self._bar_fd = None
+                self._bar_rw = False
+            for fd, _ in self._cfg_fds.values():
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+            self._cfg_fds.clear()
+            return
         for h in (self.hw, self.ht):
             if h not in (None, C.c_void_p(-1).value):
                 try:
@@ -173,6 +249,17 @@ class Session(object):
 
     # ---------------- PCI 配置空间 ----------------
     def prd(self, bus, dev, fun, reg):
+        if not IS_WIN:
+            fd = self._cfg_fd(bus, dev, fun, write=False)
+            if fd is None:
+                return 0xFFFFFFFF
+            try:
+                data = os.pread(fd, 4, reg)
+                if len(data) == 4:
+                    return struct.unpack("<I", data)[0]
+                return None
+            except OSError:
+                return None
         if self.hw is None:
             return None
         ib = struct.pack("<II", (bus << 8) | (dev << 3) | fun, reg)
@@ -183,13 +270,56 @@ class Session(object):
         return None
 
     def pwr(self, bus, dev, fun, reg, val):
+        if not IS_WIN:
+            fd = self._cfg_fd(bus, dev, fun, write=True)
+            if fd is None:
+                return False
+            try:
+                return os.pwrite(fd, struct.pack("<I", val & 0xFFFFFFFF), reg) == 4
+            except OSError:
+                return False
         if self.hw is None:
             return False
         ioctl = self.write_ioctl or IOCTL_PCI_WRITE
         return self._raw_write(ioctl, bus, dev, fun, reg, val)
 
     # ---------------- BAR0 MMIO ----------------
+    def _ensure_bar_fd(self):
+        if self._bar_fd is not None or not self.loc:
+            return self._bar_fd
+        p = os.path.join(self._sysfs_dir(*self.loc), "resource0")
+        if not os.path.exists(p):
+            return None
+        if self.write_ioctl is not None:
+            try:
+                self._bar_fd = os.open(p, os.O_RDWR | os.O_SYNC)
+                self._bar_rw = True
+                return self._bar_fd
+            except OSError:
+                pass
+        try:
+            self._bar_fd = os.open(p, os.O_RDONLY)
+            self._bar_rw = False
+            return self._bar_fd
+        except OSError:
+            return None
+
     def page(self, off):
+        if not IS_WIN:
+            poff = off & ~0xFFF
+            if poff not in self.pages:
+                fd = self._ensure_bar_fd()
+                if fd is None:
+                    return 0
+                prot = mmap.PROT_READ | (mmap.PROT_WRITE if self._bar_rw else 0)
+                try:
+                    m = mmap.mmap(fd, 0x1000, mmap.MAP_SHARED, prot, offset=poff)
+                    va = C.addressof(C.c_char.from_buffer(m)) if self._bar_rw else m
+                    self._mmaps[poff] = m
+                    self.pages[poff] = va
+                except OSError:
+                    return 0
+            return self.pages[poff]
         key = self.bar + (off & ~0xFFF)
         if key not in self.pages:
             ib = struct.pack("<QI", key, 0x1000)
@@ -207,10 +337,16 @@ class Session(object):
         va = self.page(off)
         if not va:
             return None
+        if not IS_WIN and not isinstance(va, int):
+            return struct.unpack_from("<I", va, off & 0xFFF)[0]
         return C.c_uint32.from_address(va + (off & 0xFFF)).value
 
     def page_at(self, phys):
         """任意物理地址的页映射（只读用途）"""
+        if not IS_WIN:
+            if self.bar and phys >= self.bar:
+                return self.page(phys - self.bar)
+            return 0
         key = phys & ~0xFFF
         if key not in self.pages:
             ib = struct.pack("<QI", key, 0x1000)
@@ -228,10 +364,14 @@ class Session(object):
         va = self.page_at(phys)
         if not va:
             return None
+        if not IS_WIN and not isinstance(va, int):
+            return struct.unpack_from("<I", va, phys & 0xFFF)[0]
         return C.c_uint32.from_address(va + (phys & 0xFFF)).value
 
     def wr(self, off, val, note=""):
         """写 BAR0 寄存器。★ 调用方负责写前活体检查/写后回读；这里只记录旧值。"""
+        if not IS_WIN and not self._bar_rw:
+            return False
         va = self.page(off)
         if not va:
             return False
@@ -242,13 +382,24 @@ class Session(object):
 
     # ---------------- 发现 ----------------
     def find(self, bus_max=64):
-        for b in range(bus_max):
-            for d in range(32):
-                if self.prd(b, d, 0, 0x00) == 0x1B8710DE:
-                    self.loc = (b, d, 0)
+        if not IS_WIN and os.path.isdir("/sys/bus/pci/devices"):
+            for name in sorted(os.listdir("/sys/bus/pci/devices")):
+                if not name.startswith("0000:") or len(name) != 12:
+                    continue
+                b = int(name[5:7], 16)
+                d = int(name[8:10], 16)
+                f = int(name[11], 16)
+                if self.prd(b, d, f, 0x00) == 0x1B8710DE:
+                    self.loc = (b, d, f)
                     break
-            if self.loc:
-                break
+        else:
+            for b in range(bus_max):
+                for d in range(32):
+                    if self.prd(b, d, 0, 0x00) == 0x1B8710DE:
+                        self.loc = (b, d, 0)
+                        break
+                if self.loc:
+                    break
         if not self.loc:
             return None
         b, d, f = self.loc
@@ -265,7 +416,7 @@ class Session(object):
         while ptr and ptr not in seen and ptr < 0x100:
             seen.add(ptr)
             hd = self.prd(b, d, f, ptr)
-            if hd is None:
+            if hd is None or hd == 0xFFFFFFFF:
                 return None
             if (hd & 0xFF) == 0x10:
                 return ptr
@@ -275,6 +426,17 @@ class Session(object):
     def find_root_port(self, b, d, f):
         """暴力找：哪个桥的次级总线区间包含我们的总线（取最深的那层）
         ★ 必须扫全部 function —— PCH 端口常在 fn>0（例如 00:1D.3）"""
+        if not IS_WIN:
+            try:
+                real = os.path.realpath(self._sysfs_dir(b, d, f))
+                parent = os.path.basename(os.path.dirname(real))
+                if parent.startswith("0000:") and len(parent) == 12:
+                    pb = int(parent[5:7], 16)
+                    pd = int(parent[8:10], 16)
+                    pf = int(parent[11], 16)
+                    return (pb, pd, pf)
+            except Exception:
+                pass
         best = None
         for bb in range(64):
             for dd in range(32):
@@ -378,12 +540,9 @@ if __name__ == "__main__":
                 _st.reconfigure(encoding="utf-8")
         except Exception:
             pass
-    if os.name != "nt":
-        out("本工具只支持 Windows（BYOVD 驱动 + Win32 API）")
-        sys.exit(1)
     s = Session()
-    if not s.open():
-        out("BYOVD 驱动装载失败（需要管理员权限，且 %s 存在）" % BYOVD_DIR)
+    if not s.open(detect_write=False):
+        out("驱动/sysfs 通道打开失败（Windows 需管理员权限且 %s 存在；Linux 需 root 读完整配置空间/BAR0）" % BYOVD_DIR)
         sys.exit(1)
     loc = s.find()
     if not loc:

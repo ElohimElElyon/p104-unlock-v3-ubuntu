@@ -42,6 +42,8 @@ def _data_dir():
     pd = os.environ.get("ProgramData")
     if pd:
         return os.path.join(pd, "P104Unlock")
+    if os.name != "nt":
+        return "/tmp/p104-unlock-v3"
     return HERE
 
 

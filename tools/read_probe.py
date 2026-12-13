@@ -172,6 +172,25 @@ def discover(s, vendor=VENDOR_P104, device=DEVICE_P104, bus_max=64):
 
     ★ 比 lib_p104.Session.find() 更宽：fn0 之外也扫（部分矿卡/桥会出现在别的 fn）。
     """
+    if not L.IS_WIN and os.path.isdir("/sys/bus/pci/devices"):
+        for name in sorted(os.listdir("/sys/bus/pci/devices")):
+            if not name.startswith("0000:") or len(name) != 12:
+                continue
+            bus = int(name[5:7], 16)
+            dev = int(name[8:10], 16)
+            fn = int(name[11], 16)
+            v = s.prd(bus, dev, fn, 0x00)
+            if v is None or v == 0xFFFFFFFF:
+                continue
+            if (v & 0xFFFF) == vendor and ((v >> 16) & 0xFFFF) == device:
+                s.loc = (bus, dev, fn)
+                bar = s.prd(bus, dev, fn, 0x10)
+                s.bar = (bar or 0) & 0xFFFFFFF0
+                s.cap = s.pcie_cap(bus, dev, fn)
+                s.root = s.find_root_port(bus, dev, fn)
+                s.root_cap = s.pcie_cap(*s.root) if s.root else None
+                return s.loc
+        return None
     for bus in range(bus_max):
         for dev in range(32):
             v0 = s.prd(bus, dev, 0, 0x00)
@@ -428,10 +447,7 @@ def main(argv=None):
     ap.add_argument("--json-out", default=None, help="把 JSON 写到文件")
     a = ap.parse_args(argv)
 
-    if os.name != "nt":
-        print("本工具只支持 Windows（BYOVD 驱动 + Win32 API）")
-        return 1
-    if a.drivers:
+    if a.drivers and os.name == "nt":
         d = os.path.abspath(a.drivers)
         if not os.path.isfile(os.path.join(d, "WinRing0x64.sys")):
             print("警告：%s 里没有 WinRing0x64.sys，驱动装载可能失败" % d, file=sys.stderr)
@@ -442,7 +458,9 @@ def main(argv=None):
         return 1
 
     print("", file=sys.stderr)
-    print("打开 BYOVD 通道（只读模式，不探测写通道）…", file=sys.stderr)
+    if not L.IS_WIN and os.geteuid() != 0:
+        print("提示：Linux 下非 root 只能读取 PCI 配置空间前 64 字节（无法读取 PCIe cap 与 BAR0），完整诊断请加 sudo。", file=sys.stderr)
+    print("打开 BYOVD/sysfs 通道（只读模式，不探测写通道）…", file=sys.stderr)
     s = lib_session.open_session(detect_write=False, verbose=True,
                                  vendor=vendor, device=device, bus_max=a.bus_max)
     if s is None:
