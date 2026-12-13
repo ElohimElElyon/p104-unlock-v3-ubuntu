@@ -12,8 +12,8 @@ Direct sysfs PCI `config` + `resource0` BAR0 `mmap` backend (`tools/lib_p104.py`
 python3 p104-unlock.py --status      # quick status (works without sudo; full BAR0 with sudo)
 sudo python3 p104-unlock.py --diag   # read-only PCIe & BAR0 dump (tools/read_probe.py)
 sudo python3 p104-unlock.py --dry-run
-sudo python3 p104-unlock.py --once   # one-shot Gen2 + x16 width arm (add --no-width for Gen2 only)
-sudo python3 p104-unlock.py --watch  # 20 ms resident watchdog
+sudo python3 p104-unlock.py --once   # one-shot Gen2 x4 unlock (add --width for opt-in x16 cap)
+sudo python3 p104-unlock.py --watch  # 20 ms resident watchdog (Gen2 x4 by default; --width opt-in)
 sudo python3 p104-unlock.py --install / --uninstall   # systemd service + nvidia-persistenced drop-in
 python3 p104-unlock.py --bw          # CUDA pinned H2D/D2H bandwidth test (libcuda.so.1)
 sudo python3 p104-unlock.py --off    # disarm x16 width back to 0x20085800

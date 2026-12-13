@@ -200,7 +200,7 @@ def _write_status(bdf, ls, lc, samples, rewrites):
         pass
 
 
-def cmd_watch(device_str="10de:1b87", width_enabled=True, interval_ms=20, quiet=False):
+def cmd_watch(device_str="10de:1b87", width_enabled=False, interval_ms=20, quiet=False):
     """v3.3 resident 20ms watchdog loop: polls cached sysfs config/BAR0 and re-applies on RM drop."""
     if os.name != "nt" and os.geteuid() != 0:
         print("[ERROR] Root privileges required for BAR0/PCIe register access (run with sudo).")
@@ -296,7 +296,7 @@ def cmd_watch(device_str="10de:1b87", width_enabled=True, interval_ms=20, quiet=
     return 0
 
 
-def cmd_install(width_enabled=True, interval_ms=20):
+def cmd_install(width_enabled=False, interval_ms=20):
     if os.geteuid() != 0:
         print("[ERROR] --install requires root (sudo).")
         return 2
@@ -308,14 +308,14 @@ def cmd_install(width_enabled=True, interval_ms=20):
     except Exception:
         pass
     script_path = os.path.abspath(__file__)
-    wflag = "" if width_enabled else " --no-width"
+    wflag = " --width" if width_enabled else ""
     unit = f"""[Unit]
-Description=P104-100 PCIe Gen2 x4 + x16 Width Declaration Watchdog (v3.3)
+Description=P104-100 PCIe Gen2 x4 Watchdog (v3.3)
 After=multi-user.target nvidia-persistenced.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 {script_path} --watch --interval-ms {interval_ms} --quiet{wflag}
+ExecStart=/usr/bin/python3 -B {script_path} --watch --interval-ms {interval_ms} --quiet{wflag}
 Restart=always
 RestartSec=2
 
@@ -380,8 +380,10 @@ def main(argv=None):
     g.add_argument("--uninstall", "-uninstall", action="store_true",
                    help="Stop and remove systemd watchdog service")
 
+    ap.add_argument("--width", "-width", action="store_true",
+                    help="Opt-in: also arm LnkCap x16 width declaration (default: Gen2 speed only)")
     ap.add_argument("--no-width", "-nowidth", action="store_true",
-                    help="Skip x16 width declaration (Gen2 speed only)")
+                    help="Gen2 speed only (default; kept for compatibility)")
     ap.add_argument("--interval-ms", type=int, default=20,
                     help="Watchdog polling interval in ms (default: 20)")
     ap.add_argument("--device", default="10de:1b87",
@@ -390,7 +392,7 @@ def main(argv=None):
                     help="Minimal console output")
     a = ap.parse_args(argv)
 
-    width_enabled = not a.no_width
+    width_enabled = a.width and not a.no_width
 
     if a.status:
         return cmd_check(a.device)
